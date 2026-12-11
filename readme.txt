@@ -164,6 +164,15 @@ transactions, and you can regenerate it from your ElyonPay dashboard at any time
 
 == Changelog ==
 
+= 1.4.0 (unreleased) =
+* Parcel tracking: once an order paid with ElyonPay ships, its tracking number
+  is filed with the ElyonPay sale. It is read from the WooCommerce Shipment
+  Tracking extension (or Advanced Shipment Tracking), or typed in the new
+  "Suivi du colis (ElyonPay)" box of the order screen. Sent in the background,
+  retried when ElyonPay cannot take it yet; a refused number is explained in an
+  order note. A "Suivi des colis" setting turns it off.
+* Requires the ElyonPay PHP SDK 1.2.
+
 = 1.3.1 =
 * The legacy email + password login stops working once two-step verification
   (MFA) is enabled on the ElyonPay account. The settings page, the admin notice

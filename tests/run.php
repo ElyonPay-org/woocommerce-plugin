@@ -28,6 +28,7 @@ if (!method_exists('ElyonPay\\Client', 'usesApiKey')) {
 }
 
 require dirname(__DIR__) . '/includes/class-elyonpay-wc-gateway.php';
+require dirname(__DIR__) . '/includes/class-elyonpay-wc-shipments.php';
 
 /** Fake ElyonPay API: records requests, answers from a queue. */
 final class Fake_Api implements ElyonPay\Http\HttpClientInterface
@@ -396,6 +397,173 @@ test('currency: another key, or the other environment, is another account learne
     $live = gateway(array('testmode' => 'no', 'live_api_key' => KEY), array());
     check($live->account_currency() === '', 'same key in live mode: unknown');
 
+});
+
+// --- Parcel tracking -------------------------------------------------------------------------
+
+/** A paid order: $paid is the uuid it was paid with, $uuids every link created for it. */
+function shipped_order($id, $paid, array $uuids, $status = 'processing')
+{
+    $order                 = paid_attempt_order($id, '15000', $uuids);
+    $order->status         = $status;
+    $order->transaction_id = $paid;
+    return $order;
+}
+function tracking_items(array ...$items) { return array_map(static function ($i) { return array_merge(array('tracking_provider' => '', 'custom_tracking_provider' => '', 'custom_tracking_link' => '', 'date_shipped' => ''), $i); }, $items); }
+function shipment_ok($created = true) { return ok($created ? 201 : 200, array('created' => $created, 'shipment' => array('id' => 1))); }
+function refusal($code, $status = 400) { return ok($status, array('code' => $code, 'message' => array($code . ' message'))); }
+function sync_events() { return array_values(array_filter(Stubs::$cron, static function ($e) { return $e[1] === ElyonPay_WC_Shipments::HOOK; })); }
+
+test('tracking: a Shipment Tracking number goes to the sale the order was paid with', function () {
+    $g     = gateway(array('test_api_key' => KEY), array(shipment_ok()));
+    $order = shipped_order(80, 'CM01paid', array('CM01paid', 'CM01late'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => 'ab 123 456 789 fr', 'custom_tracking_provider' => 'La Poste', 'custom_tracking_link' => 'https://www.laposte.fr/outils/suivre-vos-envois?code=AB123456789FR', 'date_shipped' => '1765400000'));
+
+    $out = (new ElyonPay_WC_Shipments($g))->sync($order);
+
+    check($out === 'sent', 'sent: ' . $out);
+    $req = $g->http_client->requests[0];
+    check($req['method'] === 'POST' && $req['url'] === 'https://api.elyonpay.net/api/transactions/CM01paid/shipments', 'paid uuid, not the latest link: ' . $req['url']);
+    check($req['headers']['Authorization'] === 'Bearer ' . KEY, 'API key');
+    $body = json_decode($req['body'], true);
+    check($body === array('tracking_number' => 'ab 123 456 789 fr', 'carrier' => 'La Poste', 'tracking_url' => 'https://www.laposte.fr/outils/suivre-vos-envois?code=AB123456789FR', 'shipped_at' => gmdate('c', 1765400000)), 'payload: ' . $req['body']);
+    check($order->meta[ElyonPay_WC_Shipments::META_SENT] === array('AB123456789FR'), 'remembered, normalised');
+    check(count($order->notes) === 1 && strpos($order->notes[0], 'transmis à ElyonPay') !== false, 'one note');
+
+    check((new ElyonPay_WC_Shipments($g))->sync($order) === 'nothing', 'second run: nothing left');
+    check(count($g->http_client->requests) === 1, 'no second call');
+});
+
+test('tracking: a provider slug stands in for the carrier name; a replay adds no note', function () {
+    $g     = gateway(array('test_api_key' => KEY), array(shipment_ok(false)));
+    $order = shipped_order(81, 'CM01paid', array('CM01paid'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => '1Z999AA10123456784', 'tracking_provider' => 'ups'));
+
+    check((new ElyonPay_WC_Shipments($g))->sync($order) === 'sent', 'sent');
+    check(json_decode($g->http_client->requests[0]['body'], true) === array('tracking_number' => '1Z999AA10123456784', 'carrier' => 'ups'), 'empty fields left out');
+    check($order->notes === array(), 'already known to ElyonPay: no note');
+});
+
+test('tracking: nothing is sent for an unpaid order, a foreign uuid, or with the option off', function () {
+    $items = tracking_items(array('tracking_number' => 'AB123456789FR'));
+
+    $g      = gateway(array('test_api_key' => KEY), array());
+    $unpaid = shipped_order(82, 'CM01paid', array('CM01paid'), 'pending');
+    $unpaid->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = $items;
+    check((new ElyonPay_WC_Shipments($g))->sync($unpaid) === 'skipped', 'unpaid: skipped');
+
+    $foreign = shipped_order(83, 'CM01typed', array('CM01paid'));
+    $foreign->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = $items;
+    check((new ElyonPay_WC_Shipments($g))->sync($foreign) === 'skipped', 'transaction id not created by this site: skipped');
+
+    $off   = gateway(array('test_api_key' => KEY, 'send_tracking' => 'no'), array());
+    $order = shipped_order(84, 'CM01paid', array('CM01paid'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = $items;
+    check((new ElyonPay_WC_Shipments($off))->sync($order) === 'skipped', 'option off: skipped');
+
+    check($g->http_client->requests === array() && $off->http_client->requests === array(), 'no call at all');
+});
+
+test('tracking: a final refusal is set aside with its reason and never retried', function () {
+    $g     = gateway(array('test_api_key' => KEY), array(refusal('INVALID_TRACKING_NUMBER'), shipment_ok()));
+    $order = shipped_order(85, 'CM01paid', array('CM01paid'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => 'X?'), array('tracking_number' => 'AB123456789FR'));
+
+    $out = (new ElyonPay_WC_Shipments($g))->run_scheduled($order, 0);
+
+    check($out === 'sent', 'the good number still goes: ' . $out);
+    check(array_keys($order->meta[ElyonPay_WC_Shipments::META_REFUSED]) === array('X?'), 'refused number kept with its reason');
+    check($order->meta[ElyonPay_WC_Shipments::META_SENT] === array('AB123456789FR'), 'the other one sent');
+    check(sync_events() === array(), 'no retry planned');
+    check(strpos($order->notes[0], 'refuse le suivi du colis X?') !== false, 'merchant told why');
+});
+
+test('tracking: a date ElyonPay will not take is dropped, the number is kept', function () {
+    $g     = gateway(array('test_api_key' => KEY), array(refusal('INVALID_SHIPPED_AT'), shipment_ok()));
+    $order = shipped_order(86, 'CM01paid', array('CM01paid'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => 'AB123456789FR', 'date_shipped' => '1000'));
+
+    check((new ElyonPay_WC_Shipments($g))->sync($order) === 'sent', 'sent');
+    $second = json_decode($g->http_client->requests[1]['body'], true);
+    check(!isset($second['shipped_at']) && $second['tracking_number'] === 'AB123456789FR', 'resent without the date');
+});
+
+test('tracking: ElyonPay not ready yet is retried on the schedule, then the merchant is told once', function () {
+    $responses = array();
+    for ($i = 0; $i <= count(ElyonPay_WC_Shipments::RETRY_DELAYS); $i++) {
+        $responses[] = refusal('NOT_SHIPPABLE');
+    }
+    $g     = gateway(array('test_api_key' => KEY), $responses);
+    $order = shipped_order(87, 'CM01paid', array('CM01paid'));
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => 'AB123456789FR'));
+    $shipments = new ElyonPay_WC_Shipments($g);
+
+    check($shipments->run_scheduled($order, 0) === 'retry', 'retry');
+    $events = sync_events();
+    check(count($events) === 1 && $events[0][2] === array(87, 1) && $events[0][0] >= time() + 299, 'next attempt in 5 minutes, numbered');
+    check($order->notes === array(), 'no note while retrying');
+
+    for ($attempt = 1; $attempt <= count(ElyonPay_WC_Shipments::RETRY_DELAYS); $attempt++) {
+        $shipments->run_scheduled($order, $attempt);
+    }
+    check(count(sync_events()) === count(ElyonPay_WC_Shipments::RETRY_DELAYS), 'one event per delay, no more');
+    check(count($order->notes) === 1 && strpos($order->notes[0], 'après plusieurs essais') !== false, 'one note when retries run out');
+    check(!isset($order->meta[ElyonPay_WC_Shipments::META_SENT][0]), 'not marked sent');
+});
+
+test('tracking: a completed order with no tracking yet is looked at again, without calling ElyonPay', function () {
+    $g     = gateway(array('test_api_key' => KEY), array());
+    $order = shipped_order(88, 'CM01paid', array('CM01paid'), 'completed');
+
+    check((new ElyonPay_WC_Shipments($g))->run_scheduled($order, 0) === 'nothing', 'nothing');
+    check(count(sync_events()) === 1, 're-check planned');
+    check($g->http_client->requests === array(), 'no call');
+
+    $processing = shipped_order(89, 'CM01paid', array('CM01paid'));
+    Stubs::$cron = array();
+    (new ElyonPay_WC_Shipments($g))->run_scheduled($processing, 0);
+    check(sync_events() === array(), 'an order not shipped yet is not polled');
+});
+
+test('tracking: an order save with a new number queues one send; nothing new, nothing queued', function () {
+    gateway(array('test_api_key' => KEY), array());
+    $order = shipped_order(90, 'CM01paid', array('CM01paid'));
+
+    ElyonPay_WC_Shipments::on_update(90, $order);
+    check(sync_events() === array(), 'no tracking: nothing queued');
+
+    $order->meta[ElyonPay_WC_Shipments::META_TRACKING_ITEMS] = tracking_items(array('tracking_number' => 'AB123456789FR'));
+    ElyonPay_WC_Shipments::on_update(90, $order);
+    ElyonPay_WC_Shipments::on_post_meta(1, 90, ElyonPay_WC_Shipments::META_TRACKING_ITEMS);
+    $events = sync_events();
+    check(count($events) === 1 && $events[0][2] === array(90, 0), 'queued once: ' . json_encode($events));
+    check(!isset($order->meta[ElyonPay_WC_Shipments::META_SENT]), 'the save itself writes nothing to the order');
+
+    $order->meta[ElyonPay_WC_Shipments::META_SENT] = array('AB123456789FR');
+    Stubs::$cron = array();
+    ElyonPay_WC_Shipments::on_update(90, $order);
+    check(sync_events() === array(), 'already sent: nothing queued');
+});
+
+test('tracking: a number typed in the order screen is kept and queued, only with a valid nonce', function () {
+    gateway(array('test_api_key' => KEY), array());
+    $order = shipped_order(91, 'CM01paid', array('CM01paid'));
+
+    $_POST = array('elyonpay_shipment_nonce' => 'forged', 'elyonpay_tracking_number' => 'AB123456789FR');
+    ElyonPay_WC_Shipments::save_meta_box(91);
+    check(!isset($order->meta[ElyonPay_WC_Shipments::META_MANUAL]), 'bad nonce: ignored');
+
+    Stubs::$can = false;
+    $_POST['elyonpay_shipment_nonce'] = 'nonce';
+    ElyonPay_WC_Shipments::save_meta_box(91);
+    check(!isset($order->meta[ElyonPay_WC_Shipments::META_MANUAL]), 'no capability: ignored');
+
+    Stubs::$can = true;
+    $_POST += array('elyonpay_carrier' => '<b>DHL</b>', 'elyonpay_tracking_url' => 'javascript:alert(1)');
+    ElyonPay_WC_Shipments::save_meta_box(91);
+    check($order->meta[ElyonPay_WC_Shipments::META_MANUAL] === array(array('tracking_number' => 'AB123456789FR', 'carrier' => 'DHL', 'tracking_url' => '')), 'kept, sanitised: ' . json_encode($order->meta[ElyonPay_WC_Shipments::META_MANUAL]));
+    check(count(sync_events()) === 1, 'queued');
+    check(array_keys(ElyonPay_WC_Shipments::collect($order)) === array('AB123456789FR'), 'collected like the others');
 });
 
 echo $failures === 0 ? "\nOK ($count checks)\n" : "\n$failures/$count checks FAILED\n";

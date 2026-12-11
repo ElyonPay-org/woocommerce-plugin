@@ -230,6 +230,13 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
                 'default' => 'fr',
                 'options' => array('fr' => 'Français', 'en' => 'English'),
             ),
+            'send_tracking' => array(
+                'title'       => __('Suivi des colis', 'elyonpay-for-woocommerce'),
+                'type'        => 'checkbox',
+                'label'       => __('Transmettre à ElyonPay le numéro de suivi des commandes payées avec ElyonPay', 'elyonpay-for-woocommerce'),
+                'default'     => 'yes',
+                'description' => __('Repris de l\'extension Shipment Tracking (ou Advanced Shipment Tracking) et du cadre « Suivi du colis » de la commande. ElyonPay le classe au dossier de la vente, en cas de litige ; il ne débloque pas le paiement à lui seul.', 'elyonpay-for-woocommerce'),
+            ),
             'legacy' => array(
                 'title'       => __('Ancienne connexion par e-mail et mot de passe (dépréciée)', 'elyonpay-for-woocommerce'),
                 'type'        => 'title',
@@ -490,6 +497,32 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
         }
 
         return $all;
+    }
+
+    /** True when the shop sends tracking numbers and the bundled SDK can (1.2 and up). */
+    public function sends_tracking()
+    {
+        return 'no' !== $this->get_option('send_tracking', 'yes')
+            && ($this->api_key !== '' || $this->uses_legacy_login())
+            && method_exists(Client::class, 'declareShipment');
+    }
+
+    /**
+     * File a parcel with an ElyonPay sale (POST /transactions/{uuid}/shipments). Idempotent: the
+     * same tracking number sent again changes nothing.
+     *
+     * @param array<string,string> $shipment tracking_number, carrier, tracking_url, shipped_at
+     *
+     * @return array{created: bool, shipment: array<string,mixed>}
+     *
+     * @throws ElyonPayException
+     */
+    public function declare_shipment($reference, array $shipment)
+    {
+        $client = $this->client();
+        $result = $client->declareShipment((string) $reference, $shipment);
+        $this->cache_token($client);
+        return $result;
     }
 
     /**

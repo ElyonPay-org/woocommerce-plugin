@@ -77,7 +77,30 @@ function elyonpay_wc_init()
 
     add_action('admin_notices', 'elyonpay_legacy_login_notice');
     add_action('admin_notices', 'elyonpay_currency_notice');
+
+    // Parcel tracking, filed with the ElyonPay sale (never sent from inside an order save).
+    require_once ELYONPAY_WC_PLUGIN_PATH . 'includes/class-elyonpay-wc-shipments.php';
+    add_action('woocommerce_order_status_completed', array('ElyonPay_WC_Shipments', 'on_completed'));
+    add_action('woocommerce_update_order', array('ElyonPay_WC_Shipments', 'on_update'), 10, 2);
+    add_action('added_post_meta', array('ElyonPay_WC_Shipments', 'on_post_meta'), 10, 3);
+    add_action('updated_post_meta', array('ElyonPay_WC_Shipments', 'on_post_meta'), 10, 3);
+    add_action('add_meta_boxes', array('ElyonPay_WC_Shipments', 'add_meta_box'));
+    // After WooCommerce's own order screen handlers (priority 10 to 50), so they cannot overwrite it.
+    add_action('woocommerce_process_shop_order_meta', array('ElyonPay_WC_Shipments', 'save_meta_box'), 60);
 }
+
+/**
+ * Scheduled send of an order's parcel tracking to ElyonPay.
+ */
+add_action('elyonpay_sync_shipments', function ($order_id, $attempt = 0) {
+    if (!class_exists('ElyonPay_WC_Shipments')) {
+        return;
+    }
+    $order = wc_get_order($order_id);
+    if ($order && $order->get_payment_method() === 'elyonpay') {
+        (new ElyonPay_WC_Shipments(new ElyonPay_WC_Gateway()))->run_scheduled($order, $attempt);
+    }
+}, 10, 2);
 
 /**
  * Webhook endpoint (?wc-api=elyonpay_webhook). The notification is unsigned: the gateway only uses
