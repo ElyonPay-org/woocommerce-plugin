@@ -171,6 +171,12 @@ transactions, and you can regenerate it from your ElyonPay dashboard at any time
   "Suivi du colis (ElyonPay)" box of the order screen. Sent in the background,
   retried when ElyonPay cannot take it yet; a refused number is explained in an
   order note. A "Suivi des colis" setting turns it off.
+* Receipt confirmation: when your ElyonPay account holds payouts until delivery,
+  the customer's account shows "Confirmer la réception" on each order still
+  waiting for it (order list and order page). The button opens the ElyonPay
+  page where the customer types the delivery code ElyonPay e-mailed them; the
+  shop never sees the code. It disappears once ElyonPay reports the order
+  delivered, and an order note tells you the hold is lifted.
 * Requires the ElyonPay PHP SDK 1.2.
 
 = 1.3.1 =

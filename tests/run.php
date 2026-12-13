@@ -29,6 +29,7 @@ if (!method_exists('ElyonPay\\Client', 'usesApiKey')) {
 
 require dirname(__DIR__) . '/includes/class-elyonpay-wc-gateway.php';
 require dirname(__DIR__) . '/includes/class-elyonpay-wc-shipments.php';
+require dirname(__DIR__) . '/includes/class-elyonpay-wc-delivery-confirmation.php';
 
 /** Fake ElyonPay API: records requests, answers from a queue. */
 final class Fake_Api implements ElyonPay\Http\HttpClientInterface
@@ -564,6 +565,118 @@ test('tracking: a number typed in the order screen is kept and queued, only with
     check($order->meta[ElyonPay_WC_Shipments::META_MANUAL] === array(array('tracking_number' => 'AB123456789FR', 'carrier' => 'DHL', 'tracking_url' => '')), 'kept, sanitised: ' . json_encode($order->meta[ElyonPay_WC_Shipments::META_MANUAL]));
     check(count(sync_events()) === 1, 'queued');
     check(array_keys(ElyonPay_WC_Shipments::collect($order)) === array('AB123456789FR'), 'collected like the others');
+});
+
+// --- Receipt confirmation --------------------------------------------------------------------
+
+/** An order paid with the given uuid whose ElyonPay sale was last read in $state. */
+function held_order($id, $uuid, $state = 'WAITING_FOR_DELIVERY', $mode = 'live')
+{
+    $order = paid_attempt_order($id, '15000', array($uuid));
+    $order->status         = 'processing';
+    $order->transaction_id = $uuid;
+    $order->meta[ElyonPay_WC_Gateway::META_STATE] = $state;
+    if ($mode !== null) {
+        $order->meta[ElyonPay_WC_Gateway::META_MODE] = $mode;
+    }
+    return $order;
+}
+
+function confirmation()
+{
+    ElyonPay_WC_Delivery_Confirmation::reset();
+    return new ElyonPay_WC_Delivery_Confirmation(gateway(array('test_api_key' => KEY), array()));
+}
+
+test('receipt: a held sale gets the ElyonPay page of its own environment, with the reference only', function () {
+    $c = confirmation();
+    check($c->url(held_order(100, 'CM01held')) === 'https://app.elyonpay.org/customer/confirm-delivery.html?ref=CM01held', 'live order: app.elyonpay.org');
+    check($c->url(held_order(101, 'CM01test', 'PENDING', 'test')) === 'https://app.elyonpay.net/customer/confirm-delivery.html?ref=CM01test', 'test order, old state name: app.elyonpay.net');
+    // The shop is in test mode here: an order without the meta (sent before 1.4.0) follows it.
+    check(strpos($c->url(held_order(102, 'CM01old', 'DELIVERING', null)), 'https://app.elyonpay.net/') === 0, 'no mode recorded: the current setting');
+});
+
+test('receipt: no button when there is nothing to confirm', function () {
+    $c = confirmation();
+    check($c->url(held_order(110, 'CM01done', 'DELIVERED')) === '', 'already delivered (or never held)');
+    check($c->url(held_order(111, 'CM01none', '')) === '', 'state never read');
+
+    $refunded = held_order(112, 'CM01ref');
+    $refunded->status = 'refunded';
+    check($c->url($refunded) === '', 'refunded order');
+
+    $unpaid = held_order(113, 'CM01unp');
+    $unpaid->status = 'pending';
+    check($c->url($unpaid) === '', 'unpaid order');
+
+    // The transaction id field can be edited by hand: only a uuid this site created counts.
+    $edited = held_order(114, 'CM01own');
+    $edited->transaction_id = 'CM01other';
+    check($c->url($edited) === '', 'transaction id typed by hand');
+});
+
+test('receipt: My Account lists the action, the order page explains it, never on the order-received page', function () {
+    ElyonPay_WC_Delivery_Confirmation::reset();
+    gateway(array('test_api_key' => KEY), array());
+    $order = held_order(120, 'CM01acc');
+
+    $actions = ElyonPay_WC_Delivery_Confirmation::my_orders_actions(array('view' => array('url' => 'v', 'name' => 'Voir')), $order);
+    check(array_keys($actions) === array('view', ElyonPay_WC_Delivery_Confirmation::ACTION), 'action added after the others');
+    check($actions[ElyonPay_WC_Delivery_Confirmation::ACTION]['url'] === 'https://app.elyonpay.org/customer/confirm-delivery.html?ref=CM01acc', 'links the page');
+
+    ob_start();
+    ElyonPay_WC_Delivery_Confirmation::order_details($order);
+    $html = ob_get_clean();
+    check(strpos($html, 'href="https://app.elyonpay.org/customer/confirm-delivery.html?ref=CM01acc"') !== false, 'block with the link');
+
+    Stubs::$order_received_page = true;
+    ob_start();
+    ElyonPay_WC_Delivery_Confirmation::order_details($order);
+    check(ob_get_clean() === '', 'nothing on the order-received page');
+
+    $done = held_order(121, 'CM01dlv', 'DELIVERED');
+    check(ElyonPay_WC_Delivery_Confirmation::my_orders_actions(array(), $done) === array(), 'no action once delivered');
+});
+
+test('receipt: the state comes from the API at payment, then from each webhook; DELIVERED drops the button', function () {
+    $order = paid_attempt_order(130, '15000', array('CM01flow'));
+    $g     = gateway(array('test_api_key' => KEY), array(tx('CM01flow', 'WAITING_FOR_DELIVERY', 15000), tx('CM01flow', 'DELIVERED', 15000)));
+
+    $g->process_webhook(notification('CM01flow'), array(), query_for($order));
+    check($order->status === 'processing', 'held sale: the order is paid');
+    check($order->meta[ElyonPay_WC_Gateway::META_STATE] === 'WAITING_FOR_DELIVERY', 'state kept');
+    check((new ElyonPay_WC_Delivery_Confirmation($g))->url($order) !== '', 'button shown');
+
+    $g->process_webhook(notification('CM01flow', 'transaction.delivered'), array(), query_for($order));
+    check($order->meta[ElyonPay_WC_Gateway::META_STATE] === 'DELIVERED', 'state updated');
+    check((new ElyonPay_WC_Delivery_Confirmation($g))->url($order) === '', 'button gone');
+    check(count(array_filter($order->notes, static function ($n) { return strpos($n, 'Réception confirmée') === 0; })) === 1, 'one note for the merchant');
+});
+
+test('receipt: a sale that is not held is DELIVERED at payment and never shows the button', function () {
+    $order = paid_attempt_order(131, '15000', array('CM01imm'));
+    $g     = gateway(array('test_api_key' => KEY), array(tx('CM01imm', 'DELIVERED', 15000)));
+    $g->process_webhook(notification('CM01imm', 'transaction.delivered'), array(), query_for($order));
+
+    check($order->status === 'processing' && $order->meta[ElyonPay_WC_Gateway::META_STATE] === 'DELIVERED', 'paid, delivered');
+    check((new ElyonPay_WC_Delivery_Confirmation($g))->url($order) === '', 'no button');
+    check(count(array_filter($order->notes, static function ($n) { return strpos($n, 'Réception confirmée') === 0; })) === 0, 'no receipt note');
+});
+
+test('receipt: another attempt of the same order never writes the state', function () {
+    $order = held_order(132, 'CM01paid2');
+    $order->meta[ElyonPay_WC_Gateway::META_ALL] = array('CM01paid2', 'CM01late2');
+    $g = gateway(array('test_api_key' => KEY), array(tx('CM01late2', 'DELIVERED', 15000)));
+    $g->process_webhook(notification('CM01late2', 'transaction.delivered'), array(), query_for($order));
+
+    check($order->meta[ElyonPay_WC_Gateway::META_STATE] === 'WAITING_FOR_DELIVERY', 'the paid sale keeps its state');
+});
+
+test('process_payment records the environment the customer is sent to pay in', function () {
+    $g     = gateway(array('test_api_key' => KEY), array(link_response('CM01env'), tx('CM01env', 'WAITING_FOR_PAYMENT', 15000)));
+    $order = new WC_Order(133, '15000');
+    $g->process_payment(133);
+    check($order->meta[ElyonPay_WC_Gateway::META_MODE] === 'test', 'test');
 });
 
 echo $failures === 0 ? "\nOK ($count checks)\n" : "\n$failures/$count checks FAILED\n";

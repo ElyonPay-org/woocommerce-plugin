@@ -87,6 +87,11 @@ function elyonpay_wc_init()
     add_action('add_meta_boxes', array('ElyonPay_WC_Shipments', 'add_meta_box'));
     // After WooCommerce's own order screen handlers (priority 10 to 50), so they cannot overwrite it.
     add_action('woocommerce_process_shop_order_meta', array('ElyonPay_WC_Shipments', 'save_meta_box'), 60);
+
+    // "Confirmer la réception" in My Account, for a sale ElyonPay holds until the customer confirms.
+    require_once ELYONPAY_WC_PLUGIN_PATH . 'includes/class-elyonpay-wc-delivery-confirmation.php';
+    add_filter('woocommerce_my_account_my_orders_actions', array('ElyonPay_WC_Delivery_Confirmation', 'my_orders_actions'), 10, 2);
+    add_action('woocommerce_order_details_after_order_table', array('ElyonPay_WC_Delivery_Confirmation', 'order_details'));
 }
 
 /**

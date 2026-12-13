@@ -17,12 +17,14 @@ final class Stubs
     public static $notices = array();
     public static $currency = 'XAF';
     public static $can = true;
+    public static $order_received_page = false;
 
     public static function reset()
     {
         self::$options = self::$transients = self::$cron = self::$orders = self::$notices = array();
         self::$currency = 'XAF';
         self::$can = true;
+        self::$order_received_page = false;
         $_POST = array();
     }
 }
@@ -55,6 +57,8 @@ function add_query_arg(array $args, $url)
 // --- hooks (unused here) ----------------------------------------------------------------------
 function add_action() {}
 function add_filter() {}
+function apply_filters($tag, $value) { return $value; }
+function is_order_received_page() { return Stubs::$order_received_page; }
 
 // --- options, transients, cron ----------------------------------------------------------------
 function delete_option($name) { unset(Stubs::$options[$name]); return true; }

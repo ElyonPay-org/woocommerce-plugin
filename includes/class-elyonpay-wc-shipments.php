@@ -120,14 +120,7 @@ final class ElyonPay_WC_Shipments
      */
     public function paid_reference($order)
     {
-        if ($order->get_payment_method() !== $this->gateway->id || !$order->is_paid()) {
-            return '';
-        }
-        $reference = (string) $order->get_transaction_id();
-        if ($reference === '' || !in_array($reference, $this->gateway->transaction_ids($order), true)) {
-            return '';
-        }
-        return $reference;
+        return $this->gateway->paid_reference($order);
     }
 
     /**
