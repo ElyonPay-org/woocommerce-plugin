@@ -3,7 +3,7 @@
  * Plugin Name:       ElyonPay for WooCommerce
  * Plugin URI:        https://github.com/ElyonPay-org/woocommerce-plugin
  * Description:       Passerelle de paiement ElyonPay pour WooCommerce (Mobile Money, cartes bancaires). Construit sur le SDK PHP officiel.
- * Version:           1.3.1
+ * Version:           1.4.0
  * Author:            ElyonPay
  * Author URI:        https://elyonpay.com
  * License:           MIT
@@ -19,7 +19,7 @@
 
 defined('ABSPATH') || exit;
 
-define('ELYONPAY_WC_VERSION', '1.3.1');
+define('ELYONPAY_WC_VERSION', '1.4.0');
 define('ELYONPAY_WC_PLUGIN_FILE', __FILE__);
 define('ELYONPAY_WC_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('ELYONPAY_WC_PLUGIN_PATH', plugin_dir_path(__FILE__));

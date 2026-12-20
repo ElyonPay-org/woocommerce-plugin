@@ -4,7 +4,7 @@ Tags: mobile money, payment gateway, mtn momo, orange money, africa
 Requires at least: 5.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.3.1
+Stable tag: 1.4.0
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -164,7 +164,7 @@ transactions, and you can regenerate it from your ElyonPay dashboard at any time
 
 == Changelog ==
 
-= 1.4.0 (unreleased) =
+= 1.4.0 =
 * Parcel tracking: once an order paid with ElyonPay ships, its tracking number
   is filed with the ElyonPay sale. It is read from the WooCommerce Shipment
   Tracking extension (or Advanced Shipment Tracking), or typed in the new
@@ -215,6 +215,9 @@ transactions, and you can regenerate it from your ElyonPay dashboard at any time
 * Previous standalone release (direct API calls).
 
 == Upgrade Notice ==
+
+= 1.4.0 =
+Files your parcels' tracking numbers with ElyonPay and lets customers confirm receipt from their account. Still signing in with email and password? That login stops working once two-step verification (MFA) is enabled: paste your API key in the settings.
 
 = 1.3.1 =
 Still signing in with your merchant email and password? That login stops working once two-step verification (MFA) is enabled on your ElyonPay account: paste your API key in the settings.
