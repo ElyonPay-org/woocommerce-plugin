@@ -24,6 +24,12 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
     const META_EXTERNAL_ID = '_elyonpay_external_id';
     /** Order meta: number of scheduled status re-checks already run. */
     const META_CHECKS = '_elyonpay_checks';
+    /** Order meta: ElyonPay state of the sale the order was paid with, as last read from the API. */
+    const META_STATE = '_elyonpay_state';
+    /** Order meta: 'test' or 'live', the environment the order was sent to pay in. */
+    const META_MODE = '_elyonpay_mode';
+    /** ElyonPay states of a paid sale whose receipt the customer has not confirmed yet. */
+    const AWAITING_RECEIPT_STATES = array('PENDING', 'WAITING_FOR_DELIVERY', 'PREPARATION', 'DELIVERING');
 
     /** Re-check delays, in seconds after the previous one: the safety net when no webhook gets through. */
     const CHECK_DELAYS = array(600, 3600, 6 * 3600, 24 * 3600);
@@ -230,10 +236,17 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
                 'default' => 'fr',
                 'options' => array('fr' => 'Français', 'en' => 'English'),
             ),
+            'send_tracking' => array(
+                'title'       => __('Suivi des colis', 'elyonpay-for-woocommerce'),
+                'type'        => 'checkbox',
+                'label'       => __('Transmettre à ElyonPay le numéro de suivi des commandes payées avec ElyonPay', 'elyonpay-for-woocommerce'),
+                'default'     => 'yes',
+                'description' => __('Repris de l\'extension Shipment Tracking (ou Advanced Shipment Tracking) et du cadre « Suivi du colis » de la commande. ElyonPay le classe au dossier de la vente, en cas de litige ; il ne débloque pas le paiement à lui seul.', 'elyonpay-for-woocommerce'),
+            ),
             'legacy' => array(
                 'title'       => __('Ancienne connexion par e-mail et mot de passe (dépréciée)', 'elyonpay-for-woocommerce'),
                 'type'        => 'title',
-                'description' => __('Utilisée seulement si la clé d\'API du mode choisi est vide. Le mot de passe ouvre tout votre compte marchand : passez à la clé d\'API, puis videz ces champs.', 'elyonpay-for-woocommerce'),
+                'description' => __('Utilisée seulement si la clé d\'API du mode choisi est vide. Elle ne marche plus dès que la validation en deux étapes (MFA) est activée sur le compte, et le mot de passe ouvre tout votre compte marchand : passez à la clé d\'API, puis videz ces champs.', 'elyonpay-for-woocommerce'),
             ),
             'role' => array(
                 'title'   => __('Rôle', 'elyonpay-for-woocommerce'),
@@ -427,6 +440,7 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
             }
             $order->update_meta_data(self::META_LATEST, $uuid);
             $order->update_meta_data(self::META_ALL, $known);
+            $order->update_meta_data(self::META_MODE, $this->testmode ? 'test' : 'live');
         }
         $order->update_meta_data(self::META_EXTERNAL_ID, $external_id);
         $order->update_meta_data(self::META_CHECKS, 0);
@@ -490,6 +504,48 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
         }
 
         return $all;
+    }
+
+    /**
+     * The ElyonPay sale the order was paid with, or '' when there is none. Only a uuid this site
+     * created for the order counts: the transaction id field can be edited by hand.
+     */
+    public function paid_reference($order)
+    {
+        if ($order->get_payment_method() !== $this->id || !$order->is_paid()) {
+            return '';
+        }
+        $reference = (string) $order->get_transaction_id();
+        if ($reference === '' || !in_array($reference, $this->transaction_ids($order), true)) {
+            return '';
+        }
+        return $reference;
+    }
+
+    /** True when the shop sends tracking numbers and the bundled SDK can (1.2 and up). */
+    public function sends_tracking()
+    {
+        return 'no' !== $this->get_option('send_tracking', 'yes')
+            && ($this->api_key !== '' || $this->uses_legacy_login())
+            && method_exists(Client::class, 'declareShipment');
+    }
+
+    /**
+     * File a parcel with an ElyonPay sale (POST /transactions/{uuid}/shipments). Idempotent: the
+     * same tracking number sent again changes nothing.
+     *
+     * @param array<string,string> $shipment tracking_number, carrier, tracking_url, shipped_at
+     *
+     * @return array{created: bool, shipment: array<string,mixed>}
+     *
+     * @throws ElyonPayException
+     */
+    public function declare_shipment($reference, array $shipment)
+    {
+        $client = $this->client();
+        $result = $client->declareShipment((string) $reference, $shipment);
+        $this->cache_token($client);
+        return $result;
     }
 
     /**
@@ -594,6 +650,7 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
                 /* translators: 1: ElyonPay transaction status (e.g. PENDING, DELIVERED), 2: transaction uuid. */
                 $order->add_order_note(sprintf(__('Paiement ElyonPay confirmé (%1$s, transaction %2$s).', 'elyonpay-for-woocommerce'), $state, $reference));
             }
+            $this->remember_state($order, $reference, (string) $state);
             return 'paid';
         }
 
@@ -610,6 +667,29 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
         // CREATED / WAITING_FOR_PAYMENT: the customer has not paid yet. The order stays "pending
         // payment", so WooCommerce's unpaid-order timeout still applies; a later payment revives it.
         return 'pending';
+    }
+
+    /**
+     * Keep the state of the sale the order was paid with: it tells whether the customer still has
+     * a receipt to confirm (ElyonPay_WC_Delivery_Confirmation). The state of another attempt
+     * of the same order says nothing about it.
+     */
+    private function remember_state($order, $reference, $state)
+    {
+        $state = strtoupper(trim($state));
+        if ($state === '' || (string) $order->get_transaction_id() !== $reference) {
+            return;
+        }
+        $previous = (string) $order->get_meta(self::META_STATE);
+        if ($previous === $state) {
+            return;
+        }
+        $order->update_meta_data(self::META_STATE, $state);
+        if ($state === 'DELIVERED' && in_array($previous, self::AWAITING_RECEIPT_STATES, true)) {
+            /* translators: %s is the ElyonPay transaction uuid. */
+            $order->add_order_note(sprintf(__('Réception confirmée sur ElyonPay (transaction %s) : la retenue est levée et le paiement vous sera versé.', 'elyonpay-for-woocommerce'), $reference));
+        }
+        $order->save();
     }
 
     /**
@@ -781,7 +861,7 @@ class ElyonPay_WC_Gateway extends WC_Payment_Gateway
         }
         if ($this->uses_legacy_login()) {
             echo '<div class="notice notice-warning inline"><p>'
-                . esc_html__('Ce mode utilise encore l\'e-mail et le mot de passe du compte marchand. Renseignez la clé d\'API : elle n\'ouvre que les paiements et se régénère si elle fuit.', 'elyonpay-for-woocommerce')
+                . esc_html__('Ce mode utilise encore l\'e-mail et le mot de passe du compte marchand : dès que la validation en deux étapes (MFA) est activée sur le compte, cette connexion demande un code à usage unique et les paiements échouent. Renseignez la clé d\'API : elle n\'ouvre que les paiements et se régénère si elle fuit.', 'elyonpay-for-woocommerce')
                 . '</p></div>';
         }
         echo '<table class="form-table">';

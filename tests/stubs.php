@@ -16,11 +16,16 @@ final class Stubs
     public static $orders = array();
     public static $notices = array();
     public static $currency = 'XAF';
+    public static $can = true;
+    public static $order_received_page = false;
 
     public static function reset()
     {
         self::$options = self::$transients = self::$cron = self::$orders = self::$notices = array();
         self::$currency = 'XAF';
+        self::$can = true;
+        self::$order_received_page = false;
+        $_POST = array();
     }
 }
 
@@ -37,6 +42,9 @@ function is_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) !==
 function wc_format_decimal($v) { return (string) (0 + $v); }
 function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
 function wp_create_nonce($action) { return 'nonce'; }
+function wp_verify_nonce($nonce, $action) { return $nonce === 'nonce' ? 1 : false; }
+function current_user_can($capability) { return Stubs::$can; }
+function esc_url_raw($url) { return filter_var((string) $url, FILTER_VALIDATE_URL) ? (string) $url : ''; }
 function wp_generate_password($length = 12, $special = true, $extra = false)
 {
     return substr(str_shuffle(str_repeat('abcdefghijklmnopqrstuvwxyz0123456789', 3)), 0, $length);
@@ -49,6 +57,8 @@ function add_query_arg(array $args, $url)
 // --- hooks (unused here) ----------------------------------------------------------------------
 function add_action() {}
 function add_filter() {}
+function apply_filters($tag, $value) { return $value; }
+function is_order_received_page() { return Stubs::$order_received_page; }
 
 // --- options, transients, cron ----------------------------------------------------------------
 function delete_option($name) { unset(Stubs::$options[$name]); return true; }
@@ -199,6 +209,7 @@ final class WC_Order
     public function get_billing_last_name() { return $this->billing['last_name']; }
     public function get_billing_email() { return $this->billing['email']; }
     public function get_status() { return $this->status; }
+    public function get_transaction_id() { return $this->transaction_id; }
     public function has_status($status) { return in_array($this->status, (array) $status, true); }
     public function is_paid() { return in_array($this->status, array('processing', 'completed'), true); }
     public function get_meta($key) { return isset($this->meta[$key]) ? $this->meta[$key] : ''; }

@@ -3,7 +3,7 @@
  * Plugin Name:       ElyonPay for WooCommerce
  * Plugin URI:        https://github.com/ElyonPay-org/woocommerce-plugin
  * Description:       Passerelle de paiement ElyonPay pour WooCommerce (Mobile Money, cartes bancaires). Construit sur le SDK PHP officiel.
- * Version:           1.3.0
+ * Version:           1.4.0
  * Author:            ElyonPay
  * Author URI:        https://elyonpay.com
  * License:           MIT
@@ -19,7 +19,7 @@
 
 defined('ABSPATH') || exit;
 
-define('ELYONPAY_WC_VERSION', '1.3.0');
+define('ELYONPAY_WC_VERSION', '1.4.0');
 define('ELYONPAY_WC_PLUGIN_FILE', __FILE__);
 define('ELYONPAY_WC_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('ELYONPAY_WC_PLUGIN_PATH', plugin_dir_path(__FILE__));
@@ -77,7 +77,35 @@ function elyonpay_wc_init()
 
     add_action('admin_notices', 'elyonpay_legacy_login_notice');
     add_action('admin_notices', 'elyonpay_currency_notice');
+
+    // Parcel tracking, filed with the ElyonPay sale (never sent from inside an order save).
+    require_once ELYONPAY_WC_PLUGIN_PATH . 'includes/class-elyonpay-wc-shipments.php';
+    add_action('woocommerce_order_status_completed', array('ElyonPay_WC_Shipments', 'on_completed'));
+    add_action('woocommerce_update_order', array('ElyonPay_WC_Shipments', 'on_update'), 10, 2);
+    add_action('added_post_meta', array('ElyonPay_WC_Shipments', 'on_post_meta'), 10, 3);
+    add_action('updated_post_meta', array('ElyonPay_WC_Shipments', 'on_post_meta'), 10, 3);
+    add_action('add_meta_boxes', array('ElyonPay_WC_Shipments', 'add_meta_box'));
+    // After WooCommerce's own order screen handlers (priority 10 to 50), so they cannot overwrite it.
+    add_action('woocommerce_process_shop_order_meta', array('ElyonPay_WC_Shipments', 'save_meta_box'), 60);
+
+    // "Confirmer la réception" in My Account, for a sale ElyonPay holds until the customer confirms.
+    require_once ELYONPAY_WC_PLUGIN_PATH . 'includes/class-elyonpay-wc-delivery-confirmation.php';
+    add_filter('woocommerce_my_account_my_orders_actions', array('ElyonPay_WC_Delivery_Confirmation', 'my_orders_actions'), 10, 2);
+    add_action('woocommerce_order_details_after_order_table', array('ElyonPay_WC_Delivery_Confirmation', 'order_details'));
 }
+
+/**
+ * Scheduled send of an order's parcel tracking to ElyonPay.
+ */
+add_action('elyonpay_sync_shipments', function ($order_id, $attempt = 0) {
+    if (!class_exists('ElyonPay_WC_Shipments')) {
+        return;
+    }
+    $order = wc_get_order($order_id);
+    if ($order && $order->get_payment_method() === 'elyonpay') {
+        (new ElyonPay_WC_Shipments(new ElyonPay_WC_Gateway()))->run_scheduled($order, $attempt);
+    }
+}, 10, 2);
 
 /**
  * Webhook endpoint (?wc-api=elyonpay_webhook). The notification is unsigned: the gateway only uses
@@ -122,7 +150,7 @@ function elyonpay_legacy_login_notice()
     }
     $url = admin_url('admin.php?page=wc-settings&tab=checkout&section=elyonpay');
     echo '<div class="notice notice-warning"><p><strong>ElyonPay :</strong> '
-        . esc_html__('la boutique se connecte encore avec l\'e-mail et le mot de passe du compte marchand. Renseignez la clé d\'API de votre tableau de bord ElyonPay.', 'elyonpay-for-woocommerce')
+        . esc_html__('la boutique se connecte encore avec l\'e-mail et le mot de passe du compte marchand. Si la validation en deux étapes (MFA) est activée sur ce compte, cette connexion ne marche plus et les paiements échouent. Renseignez la clé d\'API de votre tableau de bord ElyonPay.', 'elyonpay-for-woocommerce')
         . ' <a href="' . esc_url($url) . '">' . esc_html__('Paramètres ElyonPay', 'elyonpay-for-woocommerce') . '</a></p></div>';
 }
 

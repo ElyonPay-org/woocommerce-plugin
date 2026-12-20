@@ -37,7 +37,9 @@ Then in WordPress: **Plugins -> Add New -> Upload Plugin**, upload the zip, acti
   (`pk_live_egt_...`), one for the sandbox account, one for production. It only
   reaches the payment and transaction endpoints.
 - **Ancienne connexion** — merchant email + password + role, used only when the
-  key of the selected mode is empty. Deprecated: an admin notice asks to switch.
+  key of the selected mode is empty. Deprecated: it fails as soon as the account
+  enables two-step verification (MFA), because `POST /login` then answers `401`
+  `mfa_required` instead of a token. An admin notice asks to switch.
 
 **Currency.** The API takes no currency: it reads `amount` in the ElyonPay
 account's currency (`beneficiary_currency` of the transactions it creates). The
@@ -71,6 +73,37 @@ Order states: `pending` (awaiting payment) -> `processing/completed` (paid),
 `failed` (latest attempt declined or cancelled), or `on-hold` (paid for less
 than the order total — check before shipping).
 
+## Parcel tracking
+
+Once an order paid with ElyonPay ships, its tracking number is filed with the
+ElyonPay sale (`POST /transactions/{uuid}/shipments`, SDK `declareShipment()`,
+SDK 1.2). It shows a parcel left; ElyonPay keeps it for a dispute or for a team
+member who releases a held payout, and never releases anything on it alone.
+
+- **Sources:** the `_wc_shipment_tracking_items` meta of the WooCommerce
+  Shipment Tracking extension (Advanced Shipment Tracking writes the same), and
+  the "Suivi du colis (ElyonPay)" box of the order screen. Gelato writes its
+  tracking in the order notes, in a text not read yet.
+- **Sale:** the uuid the order was paid with (`get_transaction_id()`, set by
+  `payment_complete`), only if this site created it. Never the latest link: a
+  retry may have left it unpaid.
+- **When:** the order turns `completed`, or a save brings a number not sent yet
+  (`woocommerce_update_order`, and `added/updated_post_meta` for orders stored as
+  posts). The send is a WP-Cron event 60 s later, never inside the save: a
+  fulfilment service updating the order through the REST API must not wait on
+  ElyonPay.
+- **Retries:** ElyonPay not aware of the payment yet (`NOT_SHIPPABLE`), a
+  concurrent send (409) or an unreachable API are retried after 5 min, 1 h, 6 h
+  and 24 h, then one order note. A refused number (`INVALID_TRACKING_NUMBER`,
+  `TOO_MANY_SHIPMENTS`…) is set aside with the reason, in a note; a refused
+  `shipped_at` is dropped and the number sent without it. A completed order with
+  no tracking yet is looked at again on the same schedule, without calling
+  ElyonPay.
+- **Idempotent:** numbers accepted are kept in `_elyonpay_shipments_sent`
+  (upper case, no blanks); ElyonPay answers 200 to a number it already has.
+- **Off switch:** the "Suivi des colis" setting (on by default). With an SDK
+  older than 1.2 the plugin sends nothing.
+
 ## Status mapping
 
 Statuses are normalised by the SDK's `TransactionStatus` class — the single
@@ -103,7 +136,7 @@ php tests/run.php
 ```
 
 Runs the gateway against WordPress/WooCommerce stubs and a fake ElyonPay API
-(webhook, forged uuid, retries, amount check, legacy login). Point
+(webhook, forged uuid, retries, amount check, legacy login, parcel tracking). Point
 `ELYONPAY_SDK_SRC` at a checkout of the SDK if `vendor/` is not installed.
 
 ## Testing (sandbox)
